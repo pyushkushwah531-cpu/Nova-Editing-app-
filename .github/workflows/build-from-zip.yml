@@ -1,0 +1,150 @@
+name: Build Android App From Any ZIP
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      zip_file:
+        description: 'Optional path to .zip file (leave blank to auto-detect first .zip in repo)'
+        required: false
+        default: ''
+      gradle_task:
+        description: 'Gradle tasks to run (default: assembleDebug)'
+        required: false
+        default: 'assembleDebug'
+
+jobs:
+  build-from-zip:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate and extract ZIP file
+        id: extract
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP_INPUT="${{ github.event.inputs.zip_file }}"
+          if [ -n "$ZIP_INPUT" ]; then
+            ZIP_PATH="$ZIP_INPUT"
+          else
+            ZIP_PATH=$(find . -maxdepth 4 -not -path './.git/*' -type f -name '*.zip' | sort | head -n 1 || true)
+          fi
+
+          if [ -z "$ZIP_PATH" ] || [ ! -f "$ZIP_PATH" ]; then
+            echo "::error::No .zip file found in repository. Upload any Android project .zip to your repository."
+            exit 1
+          fi
+
+          echo "Found ZIP: $ZIP_PATH"
+          rm -rf _extracted_zip
+          mkdir -p _extracted_zip
+          unzip -q -o "$ZIP_PATH" -d _extracted_zip
+
+          # Auto-detect Android Gradle project root (handles both flat zips and nested folder zips)
+          PROJECT_DIR=$(find _extracted_zip -maxdepth 4 \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) -printf '%h\n' | sort | head -n 1 || true)
+          if [ -z "$PROJECT_DIR" ]; then
+            PROJECT_DIR=$(find _extracted_zip -maxdepth 4 -name 'gradlew' -printf '%h\n' | sort | head -n 1 || true)
+          fi
+          if [ -z "$PROJECT_DIR" ]; then
+            PROJECT_DIR=$(find _extracted_zip -maxdepth 4 \( -name 'build.gradle.kts' -o -name 'build.gradle' \) -printf '%h\n' | sort | head -n 1 || true)
+          fi
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "::error::Could not locate settings.gradle(.kts), build.gradle(.kts), or gradlew inside $ZIP_PATH."
+            exit 1
+          fi
+
+          echo "Detected Android project root: $PROJECT_DIR"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+          # Detect if gradlew + gradle-wrapper.jar are both present
+          if [ -f "$PROJECT_DIR/gradlew" ] && [ -f "$PROJECT_DIR/gradle/wrapper/gradle-wrapper.jar" ]; then
+            chmod +x "$PROJECT_DIR/gradlew"
+            echo "use_wrapper=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "use_wrapper=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          # Extract Gradle version from gradle-wrapper.properties if present, else default 8.9
+          GRADLE_VER="8.9"
+          WRAPPER_PROPS=$(find "$PROJECT_DIR" -maxdepth 3 -name 'gradle-wrapper.properties' | head -n 1 || true)
+          if [ -n "$WRAPPER_PROPS" ]; then
+            PARSED_VER=$(grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?' "$WRAPPER_PROPS" | head -n 1 | sed 's/gradle-//' || true)
+            if [ -n "$PARSED_VER" ]; then
+              GRADLE_VER="$PARSED_VER"
+            fi
+          fi
+          echo "gradle_version=$GRADLE_VER" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle (when wrapper JAR is absent)
+        if: steps.extract.outputs.use_wrapper == 'false'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ steps.extract.outputs.gradle_version }}
+
+      - name: Setup Gradle Wrapper Cache (when wrapper JAR is present)
+        if: steps.extract.outputs.use_wrapper == 'true'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Configure Android SDK local.properties
+        shell: bash
+        run: |
+          PROJECT_DIR="${{ steps.extract.outputs.project_dir }}"
+          if [ -n "${ANDROID_HOME:-}" ] && [ ! -f "$PROJECT_DIR/local.properties" ]; then
+            echo "sdk.dir=$ANDROID_HOME" > "$PROJECT_DIR/local.properties"
+          fi
+
+      - name: Build Debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROJECT_DIR="${{ steps.extract.outputs.project_dir }}"
+          TASK="${{ github.event.inputs.gradle_task || 'assembleDebug' }}"
+          cd "$PROJECT_DIR"
+          if [ "${{ steps.extract.outputs.use_wrapper }}" = "true" ]; then
+            ./gradlew $TASK --no-daemon --stacktrace
+          else
+            gradle $TASK --no-daemon --stacktrace
+          fi
+
+      - name: Build Release AAB (if supported)
+        continue-on-error: true
+        shell: bash
+        run: |
+          PROJECT_DIR="${{ steps.extract.outputs.project_dir }}"
+          cd "$PROJECT_DIR"
+          if [ "${{ steps.extract.outputs.use_wrapper }}" = "true" ]; then
+            ./gradlew bundleRelease --no-daemon --stacktrace
+          else
+            gradle bundleRelease --no-daemon --stacktrace
+          fi
+
+      - name: Collect APK and AAB outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROJECT_DIR="${{ steps.extract.outputs.project_dir }}"
+          rm -rf _build_outputs
+          mkdir -p _build_outputs
+          find "$PROJECT_DIR" -type f \( -name '*.apk' -o -name '*.aab' \) -exec cp {} _build_outputs/ \;
+          ls -lh _build_outputs/
+
+      - name: Upload APK and AAB Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-build-outputs
+          path: _build_outputs/*
+          if-no-files-found: error
+          
