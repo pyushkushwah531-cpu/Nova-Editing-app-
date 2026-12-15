@@ -1,0 +1,296 @@
+name: Build Android App From Any ZIP
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      action_mode:
+        description: 'Choose build_app (normal build) or create_keystore (generate new signing key)'
+        required: true
+        default: 'build_app'
+        type: choice
+        options:
+          - build_app
+          - create_keystore
+      zip_file:
+        description: 'Optional path to .zip file (leave blank to auto-detect first .zip in repo)'
+        required: false
+        default: ''
+      gradle_task:
+        description: 'Gradle tasks to run (default: assembleDebug)'
+        required: false
+        default: 'assembleDebug'
+      keystore_password:
+        description: 'Only for create_keystore: password (min 6 chars)'
+        required: false
+        default: ''
+      key_alias:
+        description: 'Only for create_keystore: key alias name'
+        required: false
+        default: 'quickcut'
+      privacy_url:
+        description: 'Optional custom Privacy Policy URL (defaults to StudioLinks.kt URL)'
+        required: false
+        default: ''
+
+jobs:
+  create-keystore:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.action_mode == 'create_keystore' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Generate Release Keystore (.jks)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PASS="${{ github.event.inputs.keystore_password }}"
+          ALIAS="${{ github.event.inputs.key_alias || 'quickcut' }}"
+          if [ "${#PASS}" -lt 6 ]; then
+            echo "::error::Please enter keystore_password with at least 6 characters when running create_keystore."
+            exit 1
+          fi
+          rm -rf _signing_out
+          mkdir -p _signing_out
+          keytool -genkeypair -noprompt -v \
+            -keystore _signing_out/quickcut-release.jks \
+            -storepass "$PASS" \
+            -keypass "$PASS" \
+            -alias "$ALIAS" \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=QuickCut Studio, OU=Studio, O=QuickCut Studio, L=India, ST=MP, C=IN"
+          base64 -w 0 _signing_out/quickcut-release.jks > _signing_out/KEYSTORE_BASE64.txt
+          cat > _signing_out/HOW_TO_ADD_SECRETS.txt <<EOF
+          1. Save quickcut-release.jks safely (Google Drive / backup). Never lose this file!
+          2. Open GitHub Repo -> Settings -> Secrets and variables -> Actions -> New repository secret:
+             - KEYSTORE_BASE64   = (paste full text from KEYSTORE_BASE64.txt)
+             - KEYSTORE_PASSWORD = (the password you entered)
+             - KEY_ALIAS         = $ALIAS
+             - KEY_PASSWORD      = (the password you entered)
+          3. Push/upload your project ZIP again to get Signed app-release.apk for Vivo App Store!
+          EOF
+
+      - name: Upload Signing Key Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: quickcut-signing-key
+          path: _signing_out/*
+          if-no-files-found: error
+
+  build-from-zip:
+    if: ${{ github.event.inputs.action_mode != 'create_keystore' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate and extract ZIP file
+        id: extract
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP_INPUT="${{ github.event.inputs.zip_file }}"
+          if [ -n "$ZIP_INPUT" ]; then
+            ZIP_PATH="$ZIP_INPUT"
+          else
+            ZIP_PATH=$(find . -maxdepth 4 -not -path './.git/*' -type f -name '*.zip' | sort | head -n 1 || true)
+          fi
+
+          if [ -z "$ZIP_PATH" ] || [ ! -f "$ZIP_PATH" ]; then
+            echo "::error::No .zip file found in repository. Upload any Android project .zip to your repository."
+            exit 1
+          fi
+
+          echo "Found ZIP: $ZIP_PATH"
+          rm -rf _extracted_zip
+          mkdir -p _extracted_zip
+          unzip -q -o "$ZIP_PATH" -d _extracted_zip
+
+          PROJECT_DIR=$(find _extracted_zip -maxdepth 4 \( -name 'settings.gradle.kts' -o -name 'settings.gradle' \) -printf '%h\n' | sort | head -n 1 || true)
+          if [ -z "$PROJECT_DIR" ]; then
+            PROJECT_DIR=$(find _extracted_zip -maxdepth 4 -name 'gradlew' -printf '%h\n' | sort | head -n 1 || true)
+          fi
+          if [ -z "$PROJECT_DIR" ]; then
+            PROJECT_DIR=$(find _extracted_zip -maxdepth 4 \( -name 'build.gradle.kts' -o -name 'build.gradle' \) -printf '%h\n' | sort | head -n 1 || true)
+          fi
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "::error::Could not locate settings.gradle(.kts), build.gradle(.kts), or gradlew inside $ZIP_PATH."
+            exit 1
+          fi
+
+          echo "Detected Android project root: $PROJECT_DIR"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+          if [ -f "$PROJECT_DIR/gradlew" ] && [ -f "$PROJECT_DIR/gradle/wrapper/gradle-wrapper.jar" ]; then
+            chmod +x "$PROJECT_DIR/gradlew"
+            echo "use_wrapper=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "use_wrapper=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          GRADLE_VER="8.11.1"
+          WRAPPER_PROPS=$(find "$PROJECT_DIR" -maxdepth 3 -name 'gradle-wrapper.properties' | head -n 1 || true)
+          if [ -n "$WRAPPER_PROPS" ]; then
+            PARSED_VER=$(grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?' "$WRAPPER_PROPS" | head -n 1 | sed 's/gradle-//' || true)
+            if [ -n "$PARSED_VER" ]; then
+              GRADLE_VER="$PARSED_VER"
+            fi
+          fi
+          echo "gradle_version=$GRADLE_VER" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle (when wrapper JAR is absent)
+        if: steps.extract.outputs.use_wrapper == 'false'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ steps.extract.outputs.gradle_version }}
+
+      - name: Setup Gradle Wrapper Cache (when wrapper JAR is present)
+        if: steps.extract.outputs.use_wrapper == 'true'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Configure Android SDK local.properties
+        shell: bash
+        run: |
+          PROJECT_DIR="${{ steps.extract.outputs.project_dir }}"
+          if [ -n "${ANDROID_HOME:-}" ] && [ ! -f "$PROJECT_DIR/local.properties" ]; then
+            echo "sdk.dir=$ANDROID_HOME" > "$PROJECT_DIR/local.properties"
+          fi
+
+      - name: Apply Optional Custom Privacy Policy URL
+        shell: bash
+        env:
+          INPUT_PRIVACY_URL: ${{ github.event.inputs.privacy_url }}
+          VAR_PRIVACY_URL: ${{ vars.PRIVACY_URL }}
+          SECRET_PRIVACY_URL: ${{ secrets.PRIVACY_URL }}
+        run: |
+          set -euo pipefail
+          PROJECT_DIR="${{ steps.extract.outputs.project_dir }}"
+          CUSTOM_URL="${INPUT_PRIVACY_URL:-${VAR_PRIVACY_URL:-${SECRET_PRIVACY_URL:-}}}"
+          LINKS_FILE="$PROJECT_DIR/app/src/main/java/com/quickcut/editor/model/StudioLinks.kt"
+          if [ -n "$CUSTOM_URL" ] && [ -f "$LINKS_FILE" ]; then
+            sed -i "s|const val ONLINE_PRIVACY_URL = \".*\"|const val ONLINE_PRIVACY_URL = \"$CUSTOM_URL\"|" "$LINKS_FILE"
+            echo "Updated ONLINE_PRIVACY_URL to: $CUSTOM_URL"
+          fi
+
+      - name: Prepare Release Signing Keystore (Secrets or Auto-Generate)
+        id: signing
+        shell: bash
+        env:
+          SECRET_KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          SECRET_KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          SECRET_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KS_FILE="$RUNNER_TEMP/quickcut-release.jks"
+          if [ -n "${SECRET_KEYSTORE_B64:-}" ] && [ -n "${SECRET_KEYSTORE_PASS:-}" ] && [ -n "${SECRET_KEY_ALIAS:-}" ]; then
+            printf '%s' "$SECRET_KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > "$KS_FILE"
+            echo "KEYSTORE_PATH=$KS_FILE" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=$SECRET_KEYSTORE_PASS" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=$SECRET_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=${SECRET_KEY_PASS:-$SECRET_KEYSTORE_PASS}" >> "$GITHUB_ENV"
+            echo "has_signing=true" >> "$GITHUB_OUTPUT"
+            echo "generated_temp=false" >> "$GITHUB_OUTPUT"
+            echo "Release signing configured from GitHub Secrets for Vivo App Store APK & Play AAB."
+          else
+            GEN_PASS=$(openssl rand -hex 12)
+            GEN_ALIAS="quickcut"
+            rm -rf "$RUNNER_TEMP/auto_signing"
+            mkdir -p "$RUNNER_TEMP/auto_signing"
+            keytool -genkeypair -noprompt -v \
+              -keystore "$KS_FILE" \
+              -storepass "$GEN_PASS" \
+              -keypass "$GEN_PASS" \
+              -alias "$GEN_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=QuickCut Studio, OU=Studio, O=QuickCut Studio, L=India, ST=MP, C=IN"
+            cp "$KS_FILE" "$RUNNER_TEMP/auto_signing/quickcut-release.jks"
+            base64 -w 0 "$KS_FILE" > "$RUNNER_TEMP/auto_signing/KEYSTORE_BASE64.txt"
+            cat > "$RUNNER_TEMP/auto_signing/SAVE_FOR_APP_UPDATES.txt" <<EOF
+          IMPORTANT: Save quickcut-release.jks safely (Google Drive / backup)!
+          Your app-release.apk in this download is ALREADY SIGNED with this key and ready for Vivo App Store.
+          For future app updates (v2.1+), add these 4 GitHub Secrets in Repo Settings -> Secrets and variables -> Actions:
+            KEYSTORE_BASE64   = (paste full text from KEYSTORE_BASE64.txt)
+            KEYSTORE_PASSWORD = $GEN_PASS
+            KEY_ALIAS         = $GEN_ALIAS
+            KEY_PASSWORD      = $GEN_PASS
+          EOF
+            echo "KEYSTORE_PATH=$KS_FILE" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=$GEN_PASS" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=$GEN_ALIAS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$GEN_PASS" >> "$GITHUB_ENV"
+            echo "has_signing=true" >> "$GITHUB_OUTPUT"
+            echo "generated_temp=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::Auto-generated release keystore and signed app-release.apk! Save quickcut-release.jks from android-build-outputs for future updates."
+          fi
+
+      - name: Build Debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROJECT_DIR="${{ steps.extract.outputs.project_dir }}"
+          TASK="${{ github.event.inputs.gradle_task || 'assembleDebug' }}"
+          cd "$PROJECT_DIR"
+          if [ "${{ steps.extract.outputs.use_wrapper }}" = "true" ]; then
+            ./gradlew $TASK --no-daemon --stacktrace --console=plain
+          else
+            gradle $TASK --no-daemon --stacktrace --console=plain
+          fi
+
+      - name: Build Signed Release APK & AAB (for Vivo App Store)
+        if: steps.signing.outputs.has_signing == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROJECT_DIR="${{ steps.extract.outputs.project_dir }}"
+          cd "$PROJECT_DIR"
+          if [ "${{ steps.extract.outputs.use_wrapper }}" = "true" ]; then
+            ./gradlew assembleRelease bundleRelease --no-daemon --stacktrace --console=plain
+          else
+            gradle assembleRelease bundleRelease --no-daemon --stacktrace --console=plain
+          fi
+
+          SIGNED_APK=$(find app/build/outputs/apk/release -name '*.apk' ! -name '*-unsigned.apk' | head -n 1 || true)
+          if [ -z "$SIGNED_APK" ]; then
+            echo "::error::Signed release APK was not generated!"
+            exit 1
+          fi
+          APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name 'apksigner' 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose --print-certs "$SIGNED_APK"
+          fi
+
+      - name: Collect APK and AAB outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROJECT_DIR="${{ steps.extract.outputs.project_dir }}"
+          rm -rf _build_outputs
+          mkdir -p _build_outputs
+          find "$PROJECT_DIR" -type f \( -name '*.apk' -o -name '*.aab' \) -exec cp {} _build_outputs/ \;
+          if [ -d "$RUNNER_TEMP/auto_signing" ]; then
+            cp -f "$RUNNER_TEMP/auto_signing/"* _build_outputs/ || true
+          fi
+          ls -lh _build_outputs/
+
+      - name: Upload APK and AAB Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-build-outputs
+          path: _build_outputs/*
+          if-no-files-found: error
